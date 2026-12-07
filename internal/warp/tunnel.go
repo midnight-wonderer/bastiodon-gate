@@ -137,18 +137,22 @@ func (t *Tunnel) Run(ctx context.Context) error {
 		t.setConnected(false, "")
 	}()
 
-	dev := api.NewNetstackAdapter(t.tunDev)
-	bufPool := api.NewNetBuffer(t.settings.Tunnel.MTU)
+	// Allocate MTU + connectIPMaxHead so readTUNPacket leaves headroom for WritePacketBuffer
+	// (api.NewNetstackAdapter hardcodes offset=0). Never reslice buf before bufPool.Put:
+	// api.NetBuffer.Put validates cap(buf), not len(buf).
+	bufPool := api.NewNetBuffer(connectIPMaxHead + t.settings.Tunnel.MTU)
 	pktCh := make(chan readResult)
 
-	// Single persistent TUN reader avoids leaking blocked ReadPacket goroutines on reconnect.
+	// Single persistent TUN reader avoids leaking blocked Read goroutines on reconnect.
 	go func() {
+		readBufs := make([][]byte, 1)
+		readSizes := make([]int, 1)
 		for {
 			if ctx.Err() != nil {
 				return
 			}
 			buf := bufPool.Get()
-			n, err := dev.ReadPacket(buf)
+			n, err := readTUNPacket(t.tunDev, readBufs, readSizes, buf, connectIPMaxHead)
 			if err != nil {
 				bufPool.Put(buf)
 				select {
@@ -226,7 +230,7 @@ func (t *Tunnel) Run(ctx context.Context) error {
 		t.signalReady()
 		t.logger.Info("MASQUE tunnel connected", "endpoint", t.endpoint.String())
 
-		sessionErr := t.pumpSession(ctx, dev, bufPool, pktCh, ipConn)
+		sessionErr := t.pumpSession(ctx, bufPool, pktCh, ipConn)
 		t.setConnected(false, errString(sessionErr))
 		closeConnectArtifacts(udpConn, tr, ipConn)
 
@@ -242,7 +246,6 @@ func (t *Tunnel) Run(ctx context.Context) error {
 
 func (t *Tunnel) pumpSession(
 	ctx context.Context,
-	dev api.TunnelDevice,
 	bufPool *api.NetBuffer,
 	pktCh <-chan readResult,
 	ipConn *connectip.Conn,
@@ -257,6 +260,7 @@ func (t *Tunnel) pumpSession(
 	// Uplink: netstack TUN -> CONNECT-IP
 	go func() {
 		defer wg.Done()
+		icmpBufs := make([][]byte, 1)
 		for {
 			select {
 			case <-pumpCtx.Done():
@@ -266,7 +270,7 @@ func (t *Tunnel) pumpSession(
 					errCh <- fmt.Errorf("read TUN packet: %w", pkt.err)
 					return
 				}
-				icmp, err := ipConn.WritePacket(pkt.buf[:pkt.n])
+				icmp, err := ipConn.WritePacketBuffer(pkt.buf, connectIPMaxHead, pkt.n)
 				bufPool.Put(pkt.buf)
 				if err != nil {
 					if errors.As(err, new(*connectip.CloseError)) {
@@ -277,7 +281,7 @@ func (t *Tunnel) pumpSession(
 					continue
 				}
 				if len(icmp) > 0 {
-					if err := dev.WritePacket(icmp); err != nil {
+					if err := writeTUNPacket(t.tunDev, icmpBufs, icmp); err != nil {
 						t.logger.Debug("write ICMP to TUN failed", "err", err)
 					}
 				}
@@ -288,11 +292,10 @@ func (t *Tunnel) pumpSession(
 	// Downlink: CONNECT-IP -> netstack TUN
 	go func() {
 		defer wg.Done()
-		buf := bufPool.Get()
-		defer bufPool.Put(buf)
-
+		writeBufs := make([][]byte, 1)
 		for {
-			n, err := ipConn.ReadPacket(buf, true)
+			// Safe without copying here: writeTUNPacket copies synchronously into gVisor before returning.
+			pkt, err := ipConn.ReadPacketZeroCopy(true)
 			if err != nil {
 				if errors.Is(err, io.EOF) || errors.As(err, new(*connectip.CloseError)) {
 					errCh <- fmt.Errorf("ipConn closed on read: %w", err)
@@ -304,7 +307,7 @@ func (t *Tunnel) pumpSession(
 				t.logger.Debug("read packet from MASQUE failed", "err", err)
 				continue
 			}
-			if err := dev.WritePacket(buf[:n]); err != nil {
+			if err := writeTUNPacket(t.tunDev, writeBufs, pkt); err != nil {
 				errCh <- fmt.Errorf("write TUN packet: %w", err)
 				return
 			}
@@ -409,6 +412,31 @@ type readResult struct {
 	buf []byte
 	n   int
 	err error
+}
+
+func readTUNPacket(dev tun.Device, bufs [][]byte, sizes []int, buf []byte, offset int) (int, error) {
+	bufs[0] = buf
+	sizes[0] = 0
+	defer func() {
+		bufs[0] = nil
+	}()
+	count, err := dev.Read(bufs, sizes, offset)
+	if err != nil {
+		return 0, err
+	}
+	if count <= 0 {
+		return 0, nil
+	}
+	return sizes[0], nil
+}
+
+func writeTUNPacket(dev tun.Device, bufs [][]byte, pkt []byte) error {
+	bufs[0] = pkt
+	defer func() {
+		bufs[0] = nil
+	}()
+	_, err := dev.Write(bufs, 0)
+	return err
 }
 
 type trackedConn struct {

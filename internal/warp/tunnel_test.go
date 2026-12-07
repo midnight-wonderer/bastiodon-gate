@@ -8,8 +8,10 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"net"
 	"testing"
 
+	"github.com/Diniboy1123/usque/api"
 	"github.com/Diniboy1123/usque/models"
 	"github.com/midnight-wonderer/bastiodon-gate/core"
 )
@@ -95,4 +97,45 @@ func TestStripEndpointPortAndFormatEnrollError(t *testing.T) {
 	if !errors.Is(err, core.ErrInvalidPublicKey) {
 		t.Fatalf("expected ErrInvalidPublicKey, got %v", err)
 	}
+}
+
+func TestTUNReadWithHeadroom(t *testing.T) {
+	settings := core.DefaultSettings()
+	pool := api.NewNetBuffer(connectIPMaxHead + settings.Tunnel.MTU)
+	buf := pool.Get()
+	if len(buf) != connectIPMaxHead+settings.Tunnel.MTU {
+		t.Fatalf("unexpected pooled buffer len %d", len(buf))
+	}
+
+	tun, err := NewTunnel(testCredentials(t, false), settings, nil)
+	if err != nil {
+		t.Fatalf("NewTunnel failed: %v", err)
+	}
+	defer func() { _ = tun.tunDev.Close() }()
+
+	writeErr := make(chan error, 1)
+	go func() {
+		conn, err := tun.tunNet.DialUDP(nil, &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53})
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, err = conn.Write([]byte("ping"))
+		writeErr <- err
+	}()
+
+	readBufs := make([][]byte, 1)
+	readSizes := make([]int, 1)
+	n, err := readTUNPacket(tun.tunDev, readBufs, readSizes, buf, connectIPMaxHead)
+	if err != nil {
+		t.Fatalf("readTUNPacket failed: %v", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("tunNet UDP write failed: %v", err)
+	}
+	if n < 20 || buf[connectIPMaxHead]>>4 != 4 {
+		t.Fatalf("expected IPv4 packet at offset %d, got len=%d version=%d", connectIPMaxHead, n, buf[connectIPMaxHead]>>4)
+	}
+	pool.Put(buf)
 }
