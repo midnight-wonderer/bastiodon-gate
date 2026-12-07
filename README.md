@@ -59,7 +59,7 @@ You can also pass `--config <path>` and `--credentials <path>` directly; each di
 
 ## Configuration (Optional)
 
-`bastiodon-gate` works out of the box with defaults. To customize behavior, create `$XDG_CONFIG_HOME/bastiodon-gate/settings.toml` (or `profiles/<name>/settings.toml`):
+`bastiodon-gate` works out of the box with defaults. To customize behavior, create `$XDG_CONFIG_HOME/bastiodon-gate/settings.toml` (or `profiles/<name>/settings.toml`). See [CONFIGURATION.md](CONFIGURATION.md) for the full `settings.toml` and `credentials.json` specification, path isolation rules, and migration instructions for `usque` and other clients.
 
 ```toml
 [daemon]
@@ -114,4 +114,4 @@ servers = ["10.0.0.2"]
 
 - Background daemon logs are written to `$XDG_STATE_HOME/bastiodon-gate/daemon.log`.
 - To run under `systemd --user` or `launchd`, invoke `bastiodon-gate daemon` with `daemon.idle_timeout = "0s"` (or `--idle-timeout 0s`).
-- Migrating from `usque`? Copy your existing `config.json` to `$XDG_CONFIG_HOME/bastiodon-gate/credentials.json` to reuse your registration without re-enrolling.
+- Migrating from `usque` or another client? See [CONFIGURATION.md](CONFIGURATION.md) for `credentials.json` field formats and migration steps.
