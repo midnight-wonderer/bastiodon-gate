@@ -2,16 +2,10 @@ package warp
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net"
-	"net/netip"
-	"strings"
 
 	"github.com/Diniboy1123/usque/api"
 	"github.com/Diniboy1123/usque/models"
@@ -149,44 +143,4 @@ func credentialsFromAccount(account models.AccountData, privBytes []byte, token,
 		IPv6:           account.Config.Interface.Addresses.V6,
 		ZeroTrust:      zeroTrust,
 	}, nil
-}
-
-func stripEndpointPort(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
-	}
-	if ap, err := netip.ParseAddrPort(raw); err == nil {
-		return ap.Addr().String(), nil
-	}
-	if addr, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
-		return addr.String(), nil
-	}
-	host, _, err := net.SplitHostPort(raw)
-	if err != nil {
-		return "", err
-	}
-	return strings.Trim(host, "[]"), nil
-}
-
-func isZeroTrustAccount(a models.AccountData) bool {
-	return strings.EqualFold(a.Account.AccountType, "team") ||
-		a.Account.Organization != "" ||
-		a.Account.Managed != ""
-}
-
-func generateECKeyPair() ([]byte, []byte, error) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	privBytes, err := x509.MarshalECPrivateKey(priv)
-	if err != nil {
-		return nil, nil, err
-	}
-	pubBytes, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	return privBytes, pubBytes, nil
 }

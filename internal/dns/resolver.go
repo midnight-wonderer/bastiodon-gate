@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -14,36 +13,19 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const (
-	minCacheTTL   = 5 * time.Second
-	maxCacheTTL   = 1 * time.Hour
-	maxCacheItems = 4096
-)
-
-type cacheEntry struct {
-	ip        net.IP
-	expiresAt time.Time
-}
-
-type splitRule struct {
-	suffix  string
-	servers []string
-}
-
 // TunnelResolver resolves hostnames inside the tunnel using miekg/dns,
 // optional split-DNS suffix routing, TTL caching, and singleflight coalescing.
 type TunnelResolver struct {
-	dialer  core.StreamDialer
-	servers []string
-	split   []splitRule
-	timeout time.Duration
+	dialer   core.StreamDialer
+	servers  []string
+	split    []splitRule
+	timeout  time.Duration
 	useCache bool
-	allowV4 bool
-	allowV6 bool
+	allowV4  bool
+	allowV6  bool
 
 	sf    singleflight.Group
-	mu    sync.RWMutex
-	cache map[string]cacheEntry
+	cache *dnsCache
 	now   func() time.Time
 }
 
@@ -72,28 +54,17 @@ func NewTunnelResolver(cfg Config) (*TunnelResolver, error) {
 		allowV4 = true
 	}
 
-	rules := make([]splitRule, 0, len(cfg.Settings.Split))
-	for _, r := range cfg.Settings.Split {
-		norm := normalizeSuffix(r.Suffix)
-		if norm == "" || len(r.Servers) == 0 {
-			continue
-		}
-		rules = append(rules, splitRule{
-			suffix:  norm,
-			servers: append([]string(nil), r.Servers...),
-		})
-	}
-
+	now := time.Now
 	return &TunnelResolver{
 		dialer:   cfg.Dialer,
 		servers:  append([]string(nil), cfg.Settings.Servers...),
-		split:    rules,
+		split:    compileSplitRules(cfg.Settings.Split),
 		timeout:  timeout,
 		useCache: cfg.Settings.Cache,
 		allowV4:  allowV4,
 		allowV6:  allowV6,
-		cache:    make(map[string]cacheEntry),
-		now:      time.Now,
+		cache:    newDNSCache(now),
+		now:      now,
 	}, nil
 }
 
@@ -109,18 +80,18 @@ func (r *TunnelResolver) Resolve(ctx context.Context, host string) (net.IP, erro
 
 	key := normalizeHost(trimmed)
 	if r.useCache {
-		if ip, ok := r.getCached(key); ok {
+		if ip, ok := r.cache.get(key); ok {
 			return ip, nil
 		}
 	}
 
-	servers := r.serversForHost(key)
+	servers := selectServers(r.split, r.servers, key)
 
 	// Coalesce concurrent lookups for the same hostname without tying all
 	// callers to the first caller's cancellation context.
 	ch := r.sf.DoChan(key, func() (any, error) {
 		if r.useCache {
-			if ip, ok := r.getCached(key); ok {
+			if ip, ok := r.cache.get(key); ok {
 				return ip, nil
 			}
 		}
@@ -133,7 +104,7 @@ func (r *TunnelResolver) Resolve(ctx context.Context, host string) (net.IP, erro
 			return nil, err
 		}
 		if r.useCache && ttl > 0 {
-			r.putCached(key, ip, ttl)
+			r.cache.put(key, ip, ttl)
 		}
 		return ip, nil
 	})
@@ -147,21 +118,6 @@ func (r *TunnelResolver) Resolve(ctx context.Context, host string) (net.IP, erro
 		}
 		return res.Val.(net.IP), nil
 	}
-}
-
-func (r *TunnelResolver) serversForHost(host string) []string {
-	bestLen := -1
-	var best []string
-	for _, rule := range r.split {
-		if matchesSuffix(host, rule.suffix) && len(rule.suffix) > bestLen {
-			bestLen = len(rule.suffix)
-			best = rule.servers
-		}
-	}
-	if best != nil {
-		return best
-	}
-	return r.servers
 }
 
 func (r *TunnelResolver) lookup(ctx context.Context, host string, servers []string) (net.IP, time.Duration, error) {
@@ -320,69 +276,4 @@ func extractAnswer(resp *dns.Msg, qtype uint16) (net.IP, time.Duration) {
 		}
 	}
 	return nil, 0
-}
-
-func clampTTL(ttl time.Duration) time.Duration {
-	if ttl < minCacheTTL {
-		return minCacheTTL
-	}
-	if ttl > maxCacheTTL {
-		return maxCacheTTL
-	}
-	return ttl
-}
-
-func (r *TunnelResolver) getCached(key string) (net.IP, bool) {
-	now := r.now()
-	r.mu.RLock()
-	entry, ok := r.cache[key]
-	r.mu.RUnlock()
-	if !ok || now.After(entry.expiresAt) {
-		return nil, false
-	}
-	ip := make(net.IP, len(entry.ip))
-	copy(ip, entry.ip)
-	return ip, true
-}
-
-func (r *TunnelResolver) putCached(key string, ip net.IP, ttl time.Duration) {
-	now := r.now()
-	ipCopy := make(net.IP, len(ip))
-	copy(ipCopy, ip)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.cache) >= maxCacheItems {
-		for k, v := range r.cache {
-			if now.After(v.expiresAt) {
-				delete(r.cache, k)
-			}
-		}
-		if len(r.cache) >= maxCacheItems {
-			clear(r.cache)
-		}
-	}
-	r.cache[key] = cacheEntry{
-		ip:        ipCopy,
-		expiresAt: now.Add(ttl),
-	}
-}
-
-func normalizeHost(host string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-}
-
-func normalizeSuffix(suffix string) string {
-	s := strings.ToLower(strings.TrimSpace(suffix))
-	s = strings.TrimSuffix(s, ".")
-	s = strings.TrimPrefix(s, "*")
-	s = strings.TrimPrefix(s, ".")
-	return s
-}
-
-func matchesSuffix(host, suffix string) bool {
-	if host == suffix {
-		return true
-	}
-	return strings.HasSuffix(host, "."+suffix)
 }
